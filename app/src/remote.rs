@@ -4,10 +4,12 @@
 //! Shapes are the ones recorded in `docs/port-notes.md` §8–9: one endpoint per resource, a POST of
 //! one object with an `operation`, and a reply that is the whole slice the caller renders from.
 //! Only the calls a reading client needs are here — bootstrap, authorize, projects, threads and
-//! `read`. Writes (sending a turn, saving the workspace) belong to the cloud half (§9), not this.
+//! `read`. Writes (sending a turn, saving the workspace) belong to the cloud half: the boot's
+//! session token is kept here, and `crate::cloud` is what spends it (§12).
 
 use serde_json::{Value, json};
 
+use crate::cloud;
 use crate::model::{Elevation, History, Message, Part, Role, Thread};
 
 /// What a running orchestrator answers to: its loopback port and the launch id every `/api/*` call
@@ -47,10 +49,13 @@ pub struct Transcript {
     pub elevations: Vec<Elevation>,
 }
 
-/// The sidebar's data: every project, each with its threads.
+/// The sidebar's data: every project, each with its threads — and the boot's own cloud session,
+/// kept rather than dropped, because a turn needs it (§12).
 pub struct Snapshot {
     pub account: String,
     pub projects: Vec<(RemoteProject, Vec<RemoteThread>)>,
+    /// `None` on a boot that answers no `sessionToken`; reading still works, sending cannot.
+    pub session: Option<crate::cloud::Session>,
 }
 
 impl Endpoint {
@@ -84,11 +89,19 @@ impl Endpoint {
         self.rpc("local-conversations", &body)
     }
 
-    /// `bootstrap` hands back the account and the hosted page's URL; the account is what every
-    /// later call needs, and the URL is the thing a native UI would have to replace (§9).
-    pub fn bootstrap(&self) -> Result<String, String> {
+    /// `bootstrap` hands back the account, the hosted page's URL and the cloud session token. The
+    /// account is what every loopback call needs; the token is what a turn needs (§12), and it is
+    /// kept here instead of dropped because it arrives exactly once per boot.
+    pub fn bootstrap(&self) -> Result<cloud::Session, String> {
         let reply = self.rpc("bootstrap", &json!({ "launchId": self.launch }))?;
-        string(&reply, "accountId").ok_or_else(|| "bootstrap sent no accountId".to_string())
+        match cloud::Session::parse(&reply) {
+            Some(session) => Ok(session),
+            None => {
+                let account = string(&reply, "accountId")
+                    .ok_or_else(|| "bootstrap sent no accountId".to_string())?;
+                Err(format!("bootstrap for {account} sent no cloud session"))
+            }
+        }
     }
 
     pub fn authorize(&self, account: &str) -> Result<(), String> {
@@ -146,16 +159,25 @@ impl Endpoint {
         Ok(reply)
     }
 
-    /// The sidebar's whole data set: the account, then every project with its threads.
+    /// The sidebar's whole data set: the account and its cloud session, then every project with
+    /// its threads. A boot that carries no session token still reads; the token is optional to
+    /// everything except the write half.
     pub fn snapshot(&self) -> Result<Snapshot, String> {
-        let account = self.bootstrap()?;
+        let reply = self.rpc("bootstrap", &json!({ "launchId": self.launch }))?;
+        let account = string(&reply, "accountId")
+            .ok_or_else(|| "bootstrap sent no accountId".to_string())?;
+        let session = cloud::Session::parse(&reply);
         self.authorize(&account)?;
         let mut projects = Vec::new();
         for project in self.projects(&account)? {
             let threads = self.threads(&account, &project).unwrap_or_default();
             projects.push((project, threads));
         }
-        Ok(Snapshot { account, projects })
+        Ok(Snapshot {
+            account,
+            projects,
+            session,
+        })
     }
 
     /// `operation: "read"` — the transcript window. `after: 0` is the start of the thread.

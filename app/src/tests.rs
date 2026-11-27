@@ -611,7 +611,7 @@ impl FakeOrchestrator {
                     .unwrap()
                     .push((path.clone(), launch, body.clone()));
                 let reply = if path.ends_with("/bootstrap") {
-                    r#"{"accountId":"acct-7","url":"https://app.freebuff.web/workspace"}"#
+                    r#"{"accountId":"acct-7","sessionToken":"boot-token-7","url":"https://app.freebuff.web/workspace"}"#
                 } else if body.contains(r#""operation":"authorize""#) {
                     r#"{"ok":true}"#
                 } else if body.contains(r#""operation":"projects""#) {
@@ -670,6 +670,12 @@ fn the_sync_reads_the_orchestrators_own_data() {
 
     let snapshot = endpoint.snapshot().expect("projects and threads list");
     assert_eq!(snapshot.account, "acct-7");
+    let session = snapshot.session.as_ref().expect("the boot's cloud session");
+    assert_eq!(session.token, "boot-token-7", "the token is kept, not dropped");
+    assert_eq!(
+        session.origin, "https://app.freebuff.web",
+        "the hosted origin is the scheme and authority of bootstrap's `url`"
+    );
     assert_eq!(snapshot.projects.len(), 2, "every project");
     assert_eq!(snapshot.projects[0].1[0].title, "Fix the build");
     assert!(snapshot.projects[0].1[0].running);
@@ -924,5 +930,285 @@ fn the_first_page_omits_the_cursor_the_schema_rejects() {
         reads[1].contains(r#""after":12"#),
         "a real cursor is sent: {}",
         reads[1]
+    );
+}
+
+/// A fake hosted cloud on a loopback port: it answers each request with the next canned reply and
+/// remembers the request line, its headers and its body. `http`, not `https`, on purpose — the
+/// transport's plain path is the only one a test may reach, and no test touches the internet.
+struct FakeCloud {
+    origin: String,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+}
+
+impl FakeCloud {
+    fn start(replies: Vec<String>) -> FakeCloud {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a loopback port");
+        let port = listener.local_addr().unwrap().port();
+        let calls: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        std::thread::spawn(move || {
+            for reply in replies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut all = Vec::new();
+                while all.windows(4).all(|w| w != b"\r\n\r\n") {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    all.extend_from_slice(&buf[..n]);
+                }
+                let Some(head_end) = all.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&all[..head_end]).into_owned();
+                let want: usize = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body = all[head_end + 4..].to_vec();
+                while body.len() < want {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&buf[..n]);
+                }
+                let first = head.lines().next().unwrap_or_default().to_string();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((first, head, String::from_utf8_lossy(&body).into_owned()));
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        FakeCloud {
+            origin: format!("http://127.0.0.1:{port}"),
+            calls,
+        }
+    }
+
+    fn seen(&self) -> Vec<(String, String, String)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+/// A JSON reply with the right length, the way the hosted routes answer.
+fn json_reply(status: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A server-sent stream, framed in chunks the way the hosted route sends it.
+fn chunked_stream(parts: &[&str]) -> String {
+    let mut out = String::from(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+    );
+    for part in parts {
+        out.push_str(&format!("{:x}\r\n{part}\r\n", part.len()));
+    }
+    out.push_str("0\r\n\r\n");
+    out
+}
+
+#[test]
+fn a_turn_is_posted_the_way_the_page_posts_it() {
+    let fake = FakeCloud::start(vec![json_reply("200 OK", r#"{"runId":"run-3"}"#)]);
+    let cloud = crate::cloud::Cloud::open(&fake.origin, "boot-token-7");
+    let turn = crate::cloud::Turn::new("thr-1", "why is the loop slow?");
+    let run_id = crate::cloud::new_run_id();
+    let sent = cloud
+        .send(&turn.body(&run_id, "acct-7"))
+        .expect("the run id the stream is opened with");
+    assert_eq!(sent, "run-3");
+
+    let (first, head, body) = fake.seen().remove(0);
+    assert_eq!(first, "POST /api/workspace/cloud/sends HTTP/1.1");
+    let lowered = head.to_ascii_lowercase();
+    assert!(
+        lowered.contains("origin: http://127.0.0.1:"),
+        "the hosted Origin is stated, because a native client has to: {head}"
+    );
+    assert!(
+        lowered.contains("cookie: __secure-next-auth.session-token=boot-token-7"),
+        "the boot's own token rides the cookie, not the vault's: {head}"
+    );
+    assert!(
+        lowered.contains("floor: 1"),
+        "the page's unremarkable POST header, on this route only: {head}"
+    );
+    assert!(lowered.contains("content-type: application/json"));
+
+    let sent_body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+    assert_eq!(sent_body["workspaceId"], "thr-1");
+    assert_eq!(sent_body["prompt"], "why is the loop slow?");
+    assert_eq!(sent_body["runId"], run_id.as_str());
+    assert_eq!(sent_body["instanceId"], "cloud-thr-1");
+    assert_eq!(sent_body["ownerId"], "acct-7");
+    assert_eq!(sent_body["existingChat"], true);
+    assert_eq!(sent_body["model"], "codebuff");
+    assert_eq!(sent_body["agentMode"], "build");
+    assert!(
+        sent_body.get("mission").is_none(),
+        "a build turn carries no mission object"
+    );
+}
+
+#[test]
+fn the_run_id_is_a_uuid_the_stream_can_be_opened_with() {
+    let one = crate::cloud::new_run_id();
+    let two = crate::cloud::new_run_id();
+    assert_ne!(one, two);
+    let parts: Vec<&str> = one.split('-').collect();
+    assert_eq!(
+        parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+        vec![8, 4, 4, 4, 12]
+    );
+    assert!(one.chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
+    assert_eq!(&one[14..15], "4", "a v4 uuid");
+    assert!(matches!(&one[19..20], "8" | "9" | "a" | "b"), "its variant bits");
+}
+
+#[test]
+fn a_stream_is_followed_by_sequence_number() {
+    let fake = FakeCloud::start(vec![
+        chunked_stream(&[
+            "id: 7\nevent: message\ndata: {\"seq\":7,\"status\":\"running\"}\n\n",
+            ": keepalive\n\n",
+            "id: 9\nevent: message\ndata: {\"seq\":9,\"status\":\"completed\"}\n\n",
+        ]),
+        chunked_stream(&["id: 12\nevent: message\ndata: {\"seq\":12,\"status\":\"completed\"}\n\n"]),
+    ]);
+    let cloud = crate::cloud::Cloud::open(&fake.origin, "boot-token-7");
+
+    let mut seen = Vec::new();
+    let last = cloud
+        .stream("run-3", 0, &mut |event| {
+            seen.push(event);
+            true
+        })
+        .expect("the stream ends by itself");
+    assert_eq!(last, 9, "the last sequence number is what a reconnect resumes from");
+    assert_eq!(seen.len(), 2, "the keepalive comment is not an event");
+    assert_eq!(seen[0].status().as_deref(), Some("running"));
+    assert_eq!(seen[1].status().as_deref(), Some("completed"));
+
+    // The resume: the same run, opened past the last event this client saw.
+    let resumed = cloud
+        .stream("run-3", last, &mut |_| true)
+        .expect("the resumed stream");
+    assert_eq!(resumed, 12);
+    let (first, head, _) = fake.seen().remove(1);
+    assert_eq!(
+        first,
+        "GET /api/workspace/cloud/runs/run-3/stream?after=9 HTTP/1.1"
+    );
+    let lowered = head.to_ascii_lowercase();
+    assert!(lowered.contains("accept: text/event-stream"));
+    assert!(lowered.contains("cookie: __secure-next-auth.session-token=boot-token-7"));
+}
+
+#[test]
+fn a_stream_stops_when_the_caller_says_so() {
+    let fake = FakeCloud::start(vec![chunked_stream(&[
+        "id: 1\ndata: {\"seq\":1}\n\n",
+        "id: 2\ndata: {\"seq\":2}\n\n",
+    ])]);
+    let cloud = crate::cloud::Cloud::open(&fake.origin, "t");
+    let mut count = 0;
+    let last = cloud
+        .stream("run-1", 0, &mut |_| {
+            count += 1;
+            false
+        })
+        .expect("a stop is not an error");
+    assert_eq!((count, last), (1, 1), "one event read, then the caller stopped it");
+}
+
+#[test]
+fn a_refused_turn_says_what_the_cloud_said() {
+    let fake = FakeCloud::start(vec![json_reply(
+        "403 Forbidden",
+        r#"{"error":"Invalid request origin"}"#,
+    )]);
+    let cloud = crate::cloud::Cloud::open(&fake.origin, "boot-token-7");
+    let why = cloud
+        .send(&serde_json::json!({"workspaceId":"thr-1"}))
+        .expect_err("a 403 is not a run");
+    assert!(
+        why.contains("Invalid request origin"),
+        "the server's own sentence reaches the caller: {why}"
+    );
+}
+
+#[test]
+fn a_poll_returns_the_same_events_as_a_list() {
+    let fake = FakeCloud::start(vec![json_reply(
+        "200 OK",
+        r#"{"events":[{"seq":4,"type":"message","text":"hi"},{"seq":5,"type":"status","status":"completed"}]}"#,
+    )]);
+    let cloud = crate::cloud::Cloud::open(&fake.origin, "boot-token-7");
+    let events = cloud.poll("run-3", 3).expect("a list of events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].seq, Some(4));
+    assert_eq!(events[1].status().as_deref(), Some("completed"));
+    let (first, head, _) = fake.seen().remove(0);
+    assert_eq!(first, "GET /api/workspace/cloud/runs/run-3?after=3 HTTP/1.1");
+    assert!(
+        !head.to_ascii_lowercase().contains("floor:"),
+        "only the two cloud POSTs carry floor: 1"
+    );
+}
+
+#[test]
+fn a_cancel_names_the_source_the_route_knows() {
+    let fake = FakeCloud::start(vec![json_reply("200 OK", r#"{"ok":true}"#)]);
+    let cloud = crate::cloud::Cloud::open(&fake.origin, "boot-token-7");
+    cloud.cancel("run-3", "stop").expect("a stop is accepted");
+    let (first, head, body) = fake.seen().remove(0);
+    assert_eq!(
+        first,
+        "POST /api/workspace/cloud/runs/run-3/cancel HTTP/1.1"
+    );
+    assert!(head.to_ascii_lowercase().contains("floor: 1"));
+    let sent: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+    assert_eq!(sent["source"], "stop");
+}
+
+#[test]
+fn the_hosted_origin_is_the_scheme_and_authority_of_the_boot_url() {
+    use crate::cloud::origin_of;
+    assert_eq!(
+        origin_of("https://freebuff.com/workspace?tab=1").as_deref(),
+        Some("https://freebuff.com")
+    );
+    assert_eq!(
+        origin_of("https://app.freebuff.web/workspace").as_deref(),
+        Some("https://app.freebuff.web")
+    );
+    assert_eq!(origin_of("").as_deref(), None);
+    assert_eq!(origin_of("freebuff.com").as_deref(), None);
+
+    let reply = serde_json::json!({
+        "accountId": "acct-1",
+        "sessionToken": "tok",
+        "url": "https://freebuff.com/workspace"
+    });
+    let session = crate::cloud::Session::parse(&reply).expect("a signed-in boot");
+    assert_eq!(session.origin, "https://freebuff.com");
+    assert_eq!(session.token, "tok");
+    assert!(
+        crate::cloud::Session::parse(&serde_json::json!({"accountId":"a"})).is_none(),
+        "an account without a session is not a session"
     );
 }

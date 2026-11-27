@@ -554,3 +554,52 @@ So the order of work for the write half is: keep the bootstrap session token, ad
 `Origin` with the body above, and follow the run's own stream. The last step is the only one that
 needs a person's word — and the first two are now the only unknowns left, which is a much smaller
 question than "does a native shell have permission".
+
+## 13. What the write half's client actually does
+
+§12 left three ordered steps: keep `bootstrap.sessionToken`, add a TLS client, and send `Origin` with
+the body §12 records. All three are now in the shell (`app/src/cloud.rs`), and the shape of the code
+is a set of decisions worth writing down, because each one was a choice rather than a transcription.
+
+**The token is kept, not printed.** `bootstrap` used to return `accountId` and drop the rest; it now
+returns a `Session` — account, token, and the hosted origin, taken as scheme + authority of the `url`
+the same reply carries (`https://freebuff.com/workspace?tab=1` → `https://freebuff.com`). The origin
+is derived rather than hard-coded because it is the one field a developer build or a regional deploy
+could change, and a wrong `Origin` is a 403 that reads like a permission problem. Nothing logs the
+token; the only line a boot prints is that a session exists and for which origin.
+
+**TLS is rustls with `ring` and the bundled roots.** `ring` rather than the default `aws-lc-rs`
+because the latter wants cmake and NASM on Windows, and this shell should build with the toolchain it
+already needs. The roots are `webpki-roots` rather than the OS store: one less platform branch, and
+the same trust decision on every host. The config is built once and shared. This is a dependency the
+port did not have before, and the reason it is here rather than deferred is that the cloud routes
+refuse plaintext, so there was no half-way version of the feature that was still a feature.
+
+**`floor: 1` rides exactly two routes.** The page sets it on `POST`s to `cloud/runs` and
+`cloud/sends`, and on nothing else — not on the stream, not on the poll, not on `cancel` or
+`questions`. The client does the same, because a header the server does not expect is the kind of
+difference that only shows up as a 400 later.
+
+**The stream is followed by sequence number.** `GET …/runs/{id}/stream?after={seq}` is read a line at
+a time — not read to EOF — so a live run is live, and the last `id:` seen is what the caller resumes
+from. Keepalive comments (`: ping`) are skipped and do not fire the callback; a single blank line ends
+an event, as SSE says. `stream` returns the last sequence number it saw, so "there may be more" is the
+caller calling again with that number, which is exactly what the page does at its 500-event page
+boundary. A 150-second socket budget matches the page's own open budget.
+
+**The poll returns `Event`s too.** `…/runs/{id}?after={seq}` is accepted as either a bare list or an
+object with `events`, and each item becomes an `Event` whose `data` is the item's own JSON. A caller
+that falls back from stream to poll therefore handles one type, not two.
+
+**Refusals carry the server's words.** A non-2xx is an error string built from the reply's `error`
+field when it has one (`Invalid request origin`), from the first line of the body otherwise, and from
+the status when the body says nothing. §8 already made this point about 409s; it holds for the write
+half too.
+
+**What is still unknown, and how the plan avoids guessing it.** The chat stream's own event shapes
+have never been recorded — the one instrument that exists logs `text/event-stream` bodies as metadata
+only, because reading them consumes the live channel. So the client follows the stream for the things
+it can name (status, and whatever queues and questions ride along) and, rather than parsing a guessed
+message shape, the plan is to refresh the thread with a loopback `read` once the run reports
+`completed`. That route's transcript shape *is* known (§8–9), which keeps one unknown out of the
+renderer.

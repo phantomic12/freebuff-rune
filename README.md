@@ -245,6 +245,14 @@ closer to ten).
 - The Electron menu's keyboard shortcuts (Ctrl/⌘ + `,` `T` `Shift+T` `W` `Shift+W`), routed
   app-wide so they work while the composer has focus.
 - The window's size remembered between runs (`~/.config/freebuff-rune/window.json`).
+- The write half's client (`app/src/cloud.rs`, docs §12): `bootstrap`'s `sessionToken` is kept
+  rather than dropped, and the hosted routes are implemented against it — `POST
+  /api/workspace/cloud/sends` with the hosted `Origin`, the boot token as the session cookie and the
+  page's own body fields, then the run's resumable `stream?after={seq}` read event by event, with the
+  plain `runs/{id}?after={seq}` poll as the fallback, `cancel`, and `questions`. HTTPS is rustls with
+  the bundled roots (`ring`, so no cmake on Windows); loopback tests use the plain path, so none of
+  them touches the network. Nothing calls it yet: a turn spends the account's credits, and the next
+  section says why that is still a decision and not a default.
 - Accessibility roles/labels on the shell, tabs, panel, composer field and backend status.
 
 Tests cover: pane geometry, tab press → thread switch, sidebar open → new tab, panel toggle,
@@ -255,13 +263,16 @@ plain and chunked HTTP replies, the footer's five states, the hosted-workspace c
 fake loopback orchestrator (project/thread/transcript parsing, the launch header on every call, a
 snapshot landing in the sidebar and an opened thread asking for its transcript, an empty account
 still rendering, a first page that sends no cursor), the session vault's protocol (token, key
-namespace, absent entry, refused writes and refused approvals), and (gated) a real orchestrator boot
-plus a real RPC call to it.
+namespace, absent entry, refused writes and refused approvals), the cloud client against a fake
+hosted origin on loopback (the send's request line, `Origin`, cookie, `floor: 1` and body fields; a
+run id that is a v4 uuid; a chunked stream followed by sequence number and resumed past the last
+event; the caller's stop; the poll fallback; a refused send carrying the server's own sentence), and
+(gated) a real orchestrator boot plus a real RPC call to it.
 
 ## Repository layout
 
 ```
-app/src/            the shell: tokens, model, fixtures, orchestrator client, ui/*
+app/src/            the shell: tokens, model, fixtures, orchestrator client, cloud client, ui/*
 app/src/ui/         chrome, rail, sidebar, transcript, composer, panel, settings, icons, widgets
 docs/port-notes.md  the recovered contracts (boot, handshake, launch token, API surface)
 scripts/            bootstrap-rune.sh (Rune at the pinned revision), run.sh (the window),
@@ -275,16 +286,22 @@ same license Freebuff Desktop ships under — with Rune's MIT notice carried in 
 
 ## What is mocked, and the next step
 
-The shell owns the orchestrator process, speaks its boot protocol, and now reads the account's
-own projects, threads and transcripts out of it. What it still does not have:
+The shell owns the orchestrator process, speaks its boot protocol, reads the account's own projects,
+threads and transcripts out of it, and now has a client for the write half. What it still does not
+have:
 
-- **Sending a turn.** The composer edits and submits into the model, and the model appends a
-  reasoned reply, but the turn itself is between the hosted page and the cloud (see
-  `docs/port-notes.md` §12): a same-origin `POST /api/workspace/cloud/sends` followed by a
-  resumable `runs/{id}/stream`. Measured in §12: the credential is `bootstrap.sessionToken` (the
-  vault's own token is refused — 401), and a `POST` there also wants the hosted `Origin` (403 without
-  it, 400 with it and an empty body). So the remaining work is to keep that token, add a TLS client,
-  and decide to spend the account's credits. Until then the shell does not pretend to send.
+- **A composer that spends.** The client can post a turn and follow its run (`app/src/cloud.rs`), but
+  `Enter` still goes to the model's own fixture reply (see `docs/port-notes.md` §12): a same-origin
+  `POST /api/workspace/cloud/sends` followed by a resumable `runs/{id}/stream`. Measured in §12: the
+  credential is `bootstrap.sessionToken` (the vault's own token is refused — 401), and a `POST` there
+  also wants the hosted `Origin` (403 without it, 400 with it and an empty body). Both are now known
+  and implemented, which leaves one decision, not one unknown: **sending spends the person's
+  credits**, so the wiring is deliberately the last step — the person's Enter is the only thing that
+  should start a turn, and it should be wired once, on purpose, rather than as a side effect.
+  The transcript's event shapes are also not fully known yet: the one recording that exists logged
+  `text/event-stream` bodies as metadata only (a turn has to run to read them), so the plan for the
+  stream is the shapes it does know — status, questions, queues — plus a `read` of the finished
+  thread over loopback, where the transcript shape *is* known.
 - The hosted browser and terminal panels, the updates flow, and the sign-in screen. This shell reads
   the session Electron last wrote (docs §11) but does not create one: on macOS and Linux the vault
   refuses to exist rather than half-work, and `set`/`confirm` are answered "unavailable" instead of
@@ -295,6 +312,7 @@ own projects, threads and transcripts out of it. What it still does not have:
   signed-out boot shows. The sponsored card's copy is placeholder text in the app's own voice, not
   a real ad; the CTA is inert.
 
-The next step is the write half: an HTTPS client in the shell (the page's own routes are written
-down in §12), a composer that emits the same body, and a stream reader that resumes by sequence
-number — then one turn sent deliberately, because it spends the person's credits.
+The next step is the last mile of the write half: point the composer at `crate::cloud` so Enter
+posts the same body §12 records, mark the thread `Working` until its run reports `completed`, and
+then refresh the transcript with a loopback `read` rather than parsing a stream shape nobody has
+recorded. Then one turn sent deliberately, because it spends the person's credits.

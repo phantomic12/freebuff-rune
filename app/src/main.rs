@@ -6,6 +6,7 @@
 //!   cargo run -p freebuff-rune -- --snap shot.png --scene light
 //!   cargo run -p freebuff-rune -- --tree tree.json
 
+mod cloud;
 mod fixtures;
 mod keys;
 mod model;
@@ -52,6 +53,15 @@ fn spawn_sync(handle: rune::AppHandle<State>, port: u16, launch: String) {
                 thread: thread.id.clone(),
             })
         });
+        // What the boot handed over for the write half (§12): the account, the cloud token and the
+        // hosted origin. Kept, not printed — the token is a credential — and unused until a person
+        // presses Enter on a real thread.
+        if let Some(session) = &snapshot.session {
+            eprintln!(
+                "freebuff-rune: the boot carries a cloud session for {} (a turn is possible)",
+                session.origin
+            );
+        }
         let (wants, asked) = std::sync::mpsc::channel::<model::Want>();
         let ask = wants.clone();
         let projects = snapshot.projects;
