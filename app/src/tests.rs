@@ -736,7 +736,8 @@ fn a_snapshot_lands_in_the_model_and_a_thread_opened_asks_for_its_transcript() {
 
     let mut state = State::seed();
     let (wants, asked) = std::sync::mpsc::channel::<crate::model::Want>();
-    state.apply_snapshot(snapshot.projects.clone(), wants);
+    let (turns, _turns_rx) = std::sync::mpsc::channel::<crate::cloud::Turn>();
+    state.apply_snapshot(snapshot.projects.clone(), wants, turns);
 
     // The sidebar is now the orchestrator's: one project, one real thread, no fixtures.
     assert_eq!(
@@ -776,7 +777,8 @@ fn a_snapshot_lands_in_the_model_and_a_thread_opened_asks_for_its_transcript() {
 fn an_account_with_nothing_in_it_still_renders() {
     let mut state = State::seed();
     let (wants, asked) = std::sync::mpsc::channel::<crate::model::Want>();
-    state.apply_snapshot(Vec::new(), wants);
+    let (turns, _turns_rx) = std::sync::mpsc::channel::<crate::cloud::Turn>();
+    state.apply_snapshot(Vec::new(), wants, turns);
     assert_eq!(
         state.projects.len(),
         1,
@@ -1158,10 +1160,14 @@ fn a_poll_returns_the_same_events_as_a_list() {
         r#"{"events":[{"seq":4,"type":"message","text":"hi"},{"seq":5,"type":"status","status":"completed"}]}"#,
     )]);
     let cloud = crate::cloud::Cloud::open(&fake.origin, "boot-token-7");
-    let events = cloud.poll("run-3", 3).expect("a list of events");
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].seq, Some(4));
-    assert_eq!(events[1].status().as_deref(), Some("completed"));
+    let poll = cloud.poll("run-3", 3).expect("a list of events");
+    assert_eq!(poll.events.len(), 2);
+    assert_eq!(poll.events[0].seq, Some(4));
+    assert_eq!(poll.events[1].status().as_deref(), Some("completed"));
+    assert_eq!(
+        poll.status, None,
+        "a reply that states no run status leaves it alone"
+    );
     let (first, head, _) = fake.seen().remove(0);
     assert_eq!(first, "GET /api/workspace/cloud/runs/run-3?after=3 HTTP/1.1");
     assert!(
@@ -1210,5 +1216,138 @@ fn the_hosted_origin_is_the_scheme_and_authority_of_the_boot_url() {
     assert!(
         crate::cloud::Session::parse(&serde_json::json!({"accountId":"a"})).is_none(),
         "an account without a session is not a session"
+    );
+}
+
+/// The write half, through the composer: on a synced thread, Enter posts the body §12 records and
+/// invents nothing. The turn then sits `Working` until a `read` of the same thread lands.
+#[test]
+fn a_synced_composer_posts_the_page_body_and_invents_no_reply() {
+    let fake = FakeOrchestrator::start(
+        // The `models` block of a `read` reply is the thread's own picker, which is what a turn is
+        // posted with; nothing in the shell makes one up.
+        r#"{"threads":[{"id":"thr-1","title":"Fix the build","running":false,"harness":"codebuff"}]}"#,
+        r#"{
+            "thread":{"id":"thr-1","title":"Fix the build"},
+            "history":{"firstSeq":1,"lastSeq":1,"totalMessages":1},
+            "messages":[{"seq":1,"role":"user","parts":[{"kind":"text","text":"start"}]}],
+            "models":{"model":"deepseek-v4.1-flash","effort":"high","harness":"codebuff","cliModels":[]},
+            "elevations":[]
+        }"#,
+    );
+    let endpoint = crate::remote::Endpoint {
+        port: fake.port,
+        launch: "launch-9".into(),
+    };
+    let snapshot = endpoint.snapshot().expect("the account's own data");
+    let transcript = endpoint
+        .read(&snapshot.account, "proj-alpha", "thr-1", 0)
+        .expect("the thread's transcript");
+
+    let mut state = State::seed();
+    let (wants, _asked) = std::sync::mpsc::channel::<crate::model::Want>();
+    let (turns, outbox) = std::sync::mpsc::channel::<crate::cloud::Turn>();
+    state.apply_snapshot(snapshot.projects.clone(), wants, turns);
+    state.apply_transcript("proj-alpha", "thr-1", transcript);
+    assert_eq!(
+        state.thread().picker.as_ref().map(|p| p.model.as_str()),
+        Some("deepseek-v4.1-flash"),
+        "the picker comes from the thread's own `models` block"
+    );
+
+    let mut rt = runtime(state);
+    tap(&mut rt, "composer-field");
+    rt.paste("why is the loop slow?");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+
+    let turn = outbox
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("Enter posts the turn");
+    assert_eq!(turn.workspace, "thr-1", "the thread id is the workspace");
+    assert_eq!(turn.project.as_deref(), Some("proj-alpha"));
+    assert_eq!(turn.prompt, "why is the loop slow?");
+    assert_eq!(turn.model, "deepseek-v4.1-flash");
+    assert_eq!(turn.effort, "high");
+    assert_eq!(turn.agent_mode, "build");
+
+    let thread = rt.state.thread();
+    assert_eq!(
+        thread.messages.len(),
+        2,
+        "the person's line is added; no agent reply is invented"
+    );
+    assert_eq!(thread.messages[1].role, crate::model::Role::User);
+    assert_eq!(rt.state.draft.text, "", "Enter clears the field");
+    assert_eq!(thread.status, crate::model::Status::Working);
+    assert!(thread.running, "the thread waits on its run");
+}
+
+/// A refusal becomes one line under the transcript, in the cloud's own words — not an assistant
+/// message, and not a status the sidebar cannot explain.
+#[test]
+fn a_refused_turn_is_a_notice_not_a_reply() {
+    let mut state = State::seed();
+    state.projects[0].threads[0].remote = Some(crate::model::RemoteRef {
+        project: "proj-alpha".into(),
+        thread: "thr-1".into(),
+    });
+    state.projects[0].threads[0].picker = Some(crate::remote::Picker {
+        model: "deepseek-v4.1-flash".into(),
+        effort: "high".into(),
+        harness: "codebuff".into(),
+    });
+    let before = state.thread().messages.len();
+    state.apply_turn_failed("proj-alpha", "thr-1", "Invalid request origin".into());
+
+    let thread = state.thread();
+    assert_eq!(thread.messages.len(), before, "no message is fabricated");
+    assert_eq!(thread.status, crate::model::Status::Failed);
+    assert!(!thread.running);
+    assert_eq!(thread.notice.as_deref(), Some("Invalid request origin"));
+
+    let rt = runtime(state);
+    assert!(
+        rt.find("turn-notice").is_some(),
+        "the notice is drawn under the transcript"
+    );
+}
+
+/// The write half's follower: a stream that says `running` and closes is re-opened past its last
+/// sequence number, and the poll's own status is what ends the wait.
+#[test]
+fn a_run_is_followed_until_the_poll_says_it_settled() {
+    let fake = FakeCloud::start(vec![
+        chunked_stream(&["id: 4\ndata: {\"seq\":4,\"status\":\"running\"}\n\n"]),
+        json_reply("200 OK", r#"{"status":"completed","events":[]}"#),
+    ]);
+    let cloud = crate::cloud::Cloud::open(&fake.origin, "boot-token-7");
+    let state = crate::follow(&cloud, "run-3").expect("the poll ends the wait");
+    assert_eq!(state, "completed");
+
+    let calls = fake.seen();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1].0,
+        "GET /api/workspace/cloud/runs/run-3?after=4 HTTP/1.1",
+        "the poll resumes past the last event the stream carried"
+    );
+}
+
+#[test]
+fn a_failed_run_stops_the_wait_at_once() {
+    let fake = FakeCloud::start(vec![chunked_stream(&[
+        "id: 2\ndata: {\"seq\":2,\"status\":\"failed\"}\n\n",
+    ])]);
+    let cloud = crate::cloud::Cloud::open(&fake.origin, "boot-token-7");
+    let state = crate::follow(&cloud, "run-3").expect("a failure is an answer, not an error");
+    assert_eq!(state, "failed");
+    assert_eq!(
+        fake.seen().len(),
+        1,
+        "nothing polls a run that has already settled"
     );
 }

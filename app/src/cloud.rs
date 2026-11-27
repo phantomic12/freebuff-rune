@@ -78,6 +78,19 @@ impl Event {
     }
 }
 
+/// A poll's answer: the run's status when the reply states one, and the events it carried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Poll {
+    pub status: Option<String>,
+    pub events: Vec<Event>,
+}
+
+/// `queued` | `running` | `completed` | `cancelled` | `failed` — the states a run can be in, of
+/// which the last three are the ones nothing follows.
+pub fn is_settled(status: &str) -> bool {
+    matches!(status, "completed" | "cancelled" | "failed")
+}
+
 /// What the composer emits, in the page's own field names (§12). Everything optional is left out
 /// rather than sent empty, which is what the page does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,8 +205,9 @@ impl Cloud {
     }
 
     /// A run's next events by polling, which is the fallback when a stream cannot be held. The
-    /// reply is either a list of events or an object carrying them; both shapes are accepted.
-    pub fn poll(&self, run: &str, after: u64) -> Result<Vec<Event>, String> {
+    /// reply is either a list of events or an object carrying them; either way it can also state
+    /// the run's own status, which is the one thing a client has to know to stop following it.
+    pub fn poll(&self, run: &str, after: u64) -> Result<Poll, String> {
         let path = format!("/api/workspace/cloud/runs/{run}?after={after}");
         let (status, text) = self.call("GET", &path, None)?;
         if !(200..300).contains(&status) {
@@ -201,7 +215,11 @@ impl Cloud {
         }
         let value: Value = serde_json::from_str(&text)
             .map_err(|err| format!("{path}: unreadable reply ({err})"))?;
-        Ok(events_of(&value))
+        Ok(Poll {
+            status: string(&value, "status")
+                .or_else(|| value.get("run").and_then(|run| string(run, "status"))),
+            events: events_of(&value),
+        })
     }
 
     /// A run's stream, gone through event by event. The page treats a 500-event page as "there may
@@ -281,7 +299,9 @@ impl Cloud {
     }
 
     /// Stop a run. `source` is one of `stop`, `send_now` or `system`; anything else is not a stop
-    /// the server knows.
+    /// the server knows. The shell has no stop button yet — the route is here because §12 records
+    /// it, and a stop is the other half of a turn that spends credits.
+    #[allow(dead_code)]
     pub fn cancel(&self, run: &str, source: &str) -> Result<(), String> {
         let path = format!("/api/workspace/cloud/runs/{run}/cancel");
         let body = json!({ "source": source });
@@ -294,7 +314,9 @@ impl Cloud {
     }
 
     /// The questions a run is waiting on, which also arrive in the stream. Answered by `POST`ing
-    /// `{id, answer: {skipped, answers}}` to the same path.
+    /// `{id, answer: {skipped, answers}}` to the same path. No question card is drawn yet, so
+    /// nothing calls it; the route is part of what §12 records.
+    #[allow(dead_code)]
     pub fn questions(&self, run: &str) -> Result<Value, String> {
         let path = format!("/api/workspace/cloud/runs/{run}/questions");
         let (status, text) = self.call("GET", &path, None)?;

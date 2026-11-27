@@ -245,20 +245,27 @@ closer to ten).
 - The Electron menu's keyboard shortcuts (Ctrl/⌘ + `,` `T` `Shift+T` `W` `Shift+W`), routed
   app-wide so they work while the composer has focus.
 - The window's size remembered between runs (`~/.config/freebuff-rune/window.json`).
-- The write half's client (`app/src/cloud.rs`, docs §12): `bootstrap`'s `sessionToken` is kept
-  rather than dropped, and the hosted routes are implemented against it — `POST
-  /api/workspace/cloud/sends` with the hosted `Origin`, the boot token as the session cookie and the
-  page's own body fields, then the run's resumable `stream?after={seq}` read event by event, with the
-  plain `runs/{id}?after={seq}` poll as the fallback, `cancel`, and `questions`. HTTPS is rustls with
-  the bundled roots (`ring`, so no cmake on Windows); loopback tests use the plain path, so none of
-  them touches the network. Nothing calls it yet: a turn spends the account's credits, and the next
-  section says why that is still a decision and not a default.
+- **Sending a turn** (`app/src/cloud.rs`, docs §12–13). `bootstrap`'s `sessionToken` is kept rather
+  than dropped, and the hosted routes are spoken against it: `POST /api/workspace/cloud/sends` with
+  the hosted `Origin`, the boot token as the session cookie and the page's own body fields, then the
+  run's resumable `stream?after={seq}` read event by event, with the plain `runs/{id}?after={seq}`
+  poll as the fallback, plus `cancel` and `questions`. HTTPS is rustls with the bundled roots
+  (`ring`, so no cmake on Windows); loopback tests use the plain path, so none of them touches the
+  network.
+- Enter in a synced thread posts that turn, with the model, effort and harness out of the thread's
+  own `models` block — the shell never invents a picker state. The person's line is drawn at once and
+  no reply is fabricated; the thread sits `Working` while a background thread follows the run, and
+  when it reports `completed` the transcript is re-read from the orchestrator, where the language is
+  one that has actually been recorded. A refusal is one line under the transcript, in the cloud's own
+  words. Fixture threads still answer from a fixed line, so the window is usable signed out.
 - Accessibility roles/labels on the shell, tabs, panel, composer field and backend status.
 
 Tests cover: pane geometry, tab press → thread switch, sidebar open → new tab, panel toggle,
-typing/backspace/Enter through the edit model, transcript paging by cursor and every part kind
-reaching the screen, the menu chords reaching the app with the composer focused, window-size
-round-trip and rejection, every button carrying a name, the boot-line parsers on their ugly cases,
+typing/backspace/Enter through the edit model, a synced Enter posting the page's body with the
+thread's own picker and inventing no reply, a refusal drawn as a notice, following a run from its
+stream to its poll, transcript paging by cursor and every part kind reaching the screen, the menu
+chords reaching the app with the composer focused, window-size round-trip and rejection, every
+button carrying a name, the boot-line parsers on their ugly cases,
 plain and chunked HTTP replies, the footer's five states, the hosted-workspace client against a
 fake loopback orchestrator (project/thread/transcript parsing, the launch header on every call, a
 snapshot landing in the sidebar and an opened thread asking for its transcript, an empty account
@@ -284,24 +291,23 @@ docs/screenshots/   PNGs from scripts/shot.sh, used by the README
 No Freebuff code is redistributed here; see `NOTICE.md`. Licensed Apache-2.0 (`LICENSE`) — the
 same license Freebuff Desktop ships under — with Rune's MIT notice carried in `NOTICE.md`.
 
-## What is mocked, and the next step
+## What is mocked, and what a turn costs
 
 The shell owns the orchestrator process, speaks its boot protocol, reads the account's own projects,
-threads and transcripts out of it, and now has a client for the write half. What it still does not
-have:
+threads and transcripts out of it, and sends turns to the cloud when a person asks for one. What it
+still does not have:
 
-- **A composer that spends.** The client can post a turn and follow its run (`app/src/cloud.rs`), but
-  `Enter` still goes to the model's own fixture reply (see `docs/port-notes.md` §12): a same-origin
-  `POST /api/workspace/cloud/sends` followed by a resumable `runs/{id}/stream`. Measured in §12: the
-  credential is `bootstrap.sessionToken` (the vault's own token is refused — 401), and a `POST` there
-  also wants the hosted `Origin` (403 without it, 400 with it and an empty body). Both are now known
-  and implemented, which leaves one decision, not one unknown: **sending spends the person's
-  credits**, so the wiring is deliberately the last step — the person's Enter is the only thing that
-  should start a turn, and it should be wired once, on purpose, rather than as a side effect.
-  The transcript's event shapes are also not fully known yet: the one recording that exists logged
-  `text/event-stream` bodies as metadata only (a turn has to run to read them), so the plan for the
-  stream is the shapes it does know — status, questions, queues — plus a `read` of the finished
-  thread over loopback, where the transcript shape *is* known.
+- **A turn that has actually been run.** Everything above the socket is implemented and tested
+  against a fake hosted origin, but the last mile — one real `POST /sends` with a real account — has
+  not been done, because it spends the person's credits. So the *event* shapes of a live stream are
+  still unrecorded (`docs/port-notes.md` §13), which is exactly why completion is read back over
+  loopback instead of parsed out of the stream.
+- A turn is sent because a person pressed Enter, and for no other reason: nothing in the shell posts
+  to the cloud on its own, at boot or in the background.
+- The hosted browser and terminal panels, the updates flow, and the sign-in screen. This shell reads
+  the session Electron last wrote (docs §11) but does not create one: on macOS and Linux the vault
+  refuses to exist rather than half-work, and `set`/`confirm` are answered "unavailable" instead of
+  pretending.
 - The hosted browser and terminal panels, the updates flow, and the sign-in screen. This shell reads
   the session Electron last wrote (docs §11) but does not create one: on macOS and Linux the vault
   refuses to exist rather than half-work, and `set`/`confirm` are answered "unavailable" instead of
@@ -312,7 +318,8 @@ have:
   signed-out boot shows. The sponsored card's copy is placeholder text in the app's own voice, not
   a real ad; the CTA is inert.
 
-The next step is the last mile of the write half: point the composer at `crate::cloud` so Enter
-posts the same body §12 records, mark the thread `Working` until its run reports `completed`, and
-then refresh the transcript with a loopback `read` rather than parsing a stream shape nobody has
-recorded. Then one turn sent deliberately, because it spends the person's credits.
+The next step is one turn sent deliberately, by a person, on their own account — the only way to
+learn the stream's event shapes — and then a renderer for them, so a run's prose and tool rows appear
+as they arrive instead of when the thread is read back. After that: a stop button (`cloud::cancel`
+is already there), the question cards the run asks for (`cloud::questions`), and the elevations
+queue.

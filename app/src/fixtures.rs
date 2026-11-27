@@ -31,6 +31,8 @@ fn t(
         running: status == Status::Working || status == Status::NeedsYou,
         total_messages,
         remote: None,
+        picker: None,
+        notice: None,
     }
 }
 

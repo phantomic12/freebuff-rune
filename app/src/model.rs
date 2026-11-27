@@ -11,7 +11,7 @@ pub enum Mode {
 }
 
 /// The state a thread's tab icon and its row in the sidebar both read.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Idle,
     Working,
@@ -131,6 +131,11 @@ pub struct Thread {
     pub total_messages: u64,
     /// Set when the thread came from the orchestrator; `open_thread` then asks for its transcript.
     pub remote: Option<RemoteRef>,
+    /// The thread's own picker (`models` in a `read` reply), which is what a turn is posted with.
+    pub picker: Option<crate::remote::Picker>,
+    /// Why the last turn did not go through, in the cloud's own words. Drawn under the transcript
+    /// instead of being turned into an assistant message, which would be putting words in its mouth.
+    pub notice: Option<String>,
 }
 
 /// A transcript the sync thread was asked for: which thread, by the orchestrator's ids.
@@ -140,10 +145,12 @@ pub struct Want {
     pub thread: String,
 }
 
-/// The live connection to a synced orchestrator: the channel the UI uses to ask for a transcript.
-/// Opened once, when the boot says it is signed in; the sync thread holds the account.
+/// The live connection to a synced orchestrator: the channel the UI uses to ask for a transcript,
+/// and the one a turn goes out on. Opened once, when the boot says it is signed in; the sync
+/// threads hold the account and the cloud session.
 pub struct Sync {
     pub wants: std::sync::mpsc::Sender<Want>,
+    pub turns: std::sync::mpsc::Sender<crate::cloud::Turn>,
 }
 
 impl Thread {
@@ -160,6 +167,8 @@ impl Thread {
             running: false,
             total_messages: 0,
             remote: None,
+            picker: None,
+            notice: None,
         }
     }
 
@@ -253,11 +262,16 @@ impl State {
         &mut self.projects[self.active.0].threads[self.active.1]
     }
 
-    /// Send the composer's text as the person's next message. The real app posts it to the
-    /// orchestrator; here the agent answers from a fixed line so the UI can be exercised.
+    /// Send the composer's text as the person's next message. On a synced thread this posts a real
+    /// turn (§12) and the answer arrives later, as a `read` of the same thread; on a fixture thread
+    /// the agent answers from a fixed line so the UI can be exercised without an account.
     pub fn send(&mut self) {
         let text = self.draft.text.trim().to_string();
         if text.is_empty() {
+            return;
+        }
+        if self.post_turn(&text) {
+            self.draft.clear();
             return;
         }
         self.draft.clear();
@@ -289,6 +303,70 @@ impl State {
         thread.running = true;
     }
 
+    /// Post the turn to the cloud, when there is a cloud to post it to. `true` when it went out.
+    ///
+    /// The thread's own `models` block (read out of `read`) is what names the model, the effort and
+    /// the harness — the shell does not invent a picker state it was never shown. A thread with no
+    /// picker is still sendable: the body then carries the harness the sidebar already knows and no
+    /// model, which is what the page does before its catalog lands.
+    fn post_turn(&mut self, text: &str) -> bool {
+        let (p, t) = self.active;
+        let thread = &self.projects[p].threads[t];
+        let Some(remote) = thread.remote.clone() else {
+            return false;
+        };
+        let Some(sync) = &self.sync else {
+            return false;
+        };
+        let mut turn = crate::cloud::Turn::new(&remote.thread, text);
+        turn.project = Some(remote.project.clone());
+        if let Some(picker) = &thread.picker {
+            turn.model = picker.model.clone();
+            turn.effort = picker.effort.clone();
+        }
+        if sync.turns.send(turn).is_err() {
+            return false;
+        }
+        // The person's own line is on screen at once; the answer is not invented, it arrives as a
+        // `read` once the run settles.
+        let thread = &mut self.projects[p].threads[t];
+        let seq = thread.messages.last().map_or(0, |m| m.seq) + 1;
+        thread.messages.push(Message {
+            seq,
+            role: Role::User,
+            parts: vec![Part::Text(text.to_string())],
+        });
+        thread.total_messages = thread.total_messages.max(seq);
+        thread.status = Status::Working;
+        thread.running = true;
+        thread.notice = None;
+        true
+    }
+
+    /// The turn did not go through: say so under the transcript, in the cloud's own words.
+    pub fn apply_turn_failed(&mut self, project: &str, thread: &str, why: String) {
+        let Some(target) = self.synced_thread(project, thread) else {
+            return;
+        };
+        let target = &mut self.projects[target.0].threads[target.1];
+        target.status = Status::Failed;
+        target.running = false;
+        target.notice = Some(why);
+    }
+
+    /// Where a thread the orchestrator named lives in this model, if it is still on screen.
+    fn synced_thread(&self, project: &str, thread: &str) -> Option<(usize, usize)> {
+        for (p, project_) in self.projects.iter().enumerate() {
+            for (t, thread_) in project_.threads.iter().enumerate() {
+                let Some(remote) = &thread_.remote else { continue };
+                if remote.thread == thread && remote.project == project {
+                    return Some((p, t));
+                }
+            }
+        }
+        None
+    }
+
     /// Replace the fixtures with what the orchestrator actually holds. The sidebar's shape is the
     /// same either way, which is the point of the model being the model.
     pub fn apply_snapshot(
@@ -298,6 +376,7 @@ impl State {
             Vec<crate::remote::RemoteThread>,
         )>,
         wants: std::sync::mpsc::Sender<Want>,
+        turns: std::sync::mpsc::Sender<crate::cloud::Turn>,
     ) {
         // Only projects with something to open reach the sidebar; an empty account gets one
         // placeholder, because every renderer indexes `projects[active]` rather than checking.
@@ -324,7 +403,7 @@ impl State {
         if self.open_tabs.is_empty() {
             self.open_tabs.push((0, 0));
         }
-        self.sync = Some(Sync { wants });
+        self.sync = Some(Sync { wants, turns });
     }
 
     /// Put a `read` reply on screen. The ids say which thread, because the answer arrives after the
@@ -354,6 +433,8 @@ impl State {
         let target = &mut self.projects[p].threads[t];
         target.title = transcript.title;
         target.messages = transcript.messages;
+        target.picker = transcript.picker;
+        target.notice = None;
         target.elevations = transcript.elevations;
         target.total_messages = transcript.history.total;
         target.running = transcript.history.has_newer;

@@ -603,3 +603,26 @@ it can name (status, and whatever queues and questions ride along) and, rather t
 message shape, the plan is to refresh the thread with a loopback `read` once the run reports
 `completed`. That route's transcript shape *is* known (§8–9), which keeps one unknown out of the
 renderer.
+
+**How the composer spends it.** The client above is inert on its own; `Enter` is the only thing that
+starts a turn, and only in a thread the orchestrator named *and* whose sync thread holds a session.
+Three consequences are worth stating:
+
+- **The picker is read, not guessed.** A `read` reply carries `models: {model, effort, harness}`
+  (§9), so the thread's turn is posted with exactly the state the account's own client was shown. A
+  thread read before that block arrives is still sendable, with no `model` field; the shell does not
+  invent a model id it has never seen.
+- **No reply is invented.** The person's line is drawn the moment it is posted and the thread goes
+  `Working`; nothing is appended on the agent's behalf. When the run settles as `completed`, the sync
+  thread is asked for a `read` of that thread — the route whose shape is recorded — and the transcript
+  is replaced with what the orchestrator actually holds. If the run ends `failed` or `cancelled`, or
+  the `POST` is refused, the cloud's own sentence is drawn under the transcript as a notice and the
+  thread goes `Failed`; an assistant message is never used to carry an error.
+- **Following is stream-then-poll.** `stream(run, after)` is opened, its events are read for `status`,
+  and if it closes without settling the poll of `runs/{id}?after={after}` states the run's own status;
+  the loop stops on `completed`/`cancelled`/`failed`, sleeps two seconds between attempts, and gives
+  up after thirty minutes rather than polling for ever. The first open sends `after=0`, which is the
+  one parameter here that has not been measured — the `read` route's schema rejected a zero cursor
+  (§9), and a `stream` with no cursor at all has not been observed. If the first open of a real run
+  answers 400 rather than a stream, that is where the fault is, and the fix is to omit the parameter
+  rather than send zero.

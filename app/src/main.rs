@@ -53,20 +53,30 @@ fn spawn_sync(handle: rune::AppHandle<State>, port: u16, launch: String) {
                 thread: thread.id.clone(),
             })
         });
-        // What the boot handed over for the write half (§12): the account, the cloud token and the
-        // hosted origin. Kept, not printed — the token is a credential — and unused until a person
-        // presses Enter on a real thread.
-        if let Some(session) = &snapshot.session {
-            eprintln!(
-                "freebuff-rune: the boot carries a cloud session for {} (a turn is possible)",
-                session.origin
-            );
-        }
         let (wants, asked) = std::sync::mpsc::channel::<model::Want>();
+        let (turns, outbox) = std::sync::mpsc::channel::<cloud::Turn>();
         let ask = wants.clone();
+        let refresh = wants.clone();
         let projects = snapshot.projects;
-        handle.update(move |s, _| s.apply_snapshot(projects, wants));
+        handle.update(move |s, _| s.apply_snapshot(projects, wants, turns));
         eprintln!("freebuff-rune: synced the orchestrator's projects");
+
+        // What the boot handed over for the write half (§12): the cloud session, kept rather than
+        // dropped. A turn spends the account's credits, so the only thing that starts one is a person
+        // pressing Enter in a synced thread — never this thread on its own.
+        match snapshot.session.clone() {
+            Some(session) => {
+                eprintln!(
+                    "freebuff-rune: the boot carries a cloud session for {}; a turn is sendable",
+                    session.origin
+                );
+                spawn_turns(handle.clone(), session, refresh, outbox);
+            }
+            None => eprintln!(
+                "freebuff-rune: the boot carries no session token; turns stay on the fixtures"
+            ),
+        }
+
         if let Some(want) = first {
             let _ = ask.send(want);
         }
@@ -81,6 +91,104 @@ fn spawn_sync(handle: rune::AppHandle<State>, port: u16, launch: String) {
             }
         }
     });
+}
+
+/// Post the turns a person starts, and follow each run to its end: the write half (§12), driven by
+/// the composer instead of by a test.
+///
+/// The run is followed for its status only. Its message shapes have never been recorded (§13), so
+/// when it settles the transcript is refreshed from the orchestrator's own `read` — where the shape
+/// *is* known — rather than parsed out of a stream nobody has a sample of.
+fn spawn_turns(
+    handle: rune::AppHandle<State>,
+    session: cloud::Session,
+    wants: std::sync::mpsc::Sender<model::Want>,
+    turns: std::sync::mpsc::Receiver<cloud::Turn>,
+) {
+    std::thread::spawn(move || {
+        let hosted = cloud::Cloud::new(&session);
+        while let Ok(turn) = turns.recv() {
+            let project = turn.project.clone().unwrap_or_default();
+            let thread = turn.workspace.clone();
+            let run_id = cloud::new_run_id();
+            eprintln!("freebuff-rune: sending a turn on {thread} (run {run_id})");
+            let run = match hosted.send(&turn.body(&run_id, &session.account)) {
+                Ok(run) => run,
+                Err(why) => {
+                    eprintln!("freebuff-rune: the turn was refused: {why}");
+                    let (p, t) = (project.clone(), thread.clone());
+                    handle.update(move |s, _| s.apply_turn_failed(&p, &t, why));
+                    continue;
+                }
+            };
+            match follow(&hosted, &run) {
+                Ok(state) if state == "completed" => {
+                    eprintln!("freebuff-rune: run {run} completed; reading the thread back");
+                    let _ = wants.send(model::Want {
+                        project,
+                        thread: thread.clone(),
+                    });
+                }
+                Ok(state) => {
+                    let why = format!("the run {state} before it answered");
+                    eprintln!("freebuff-rune: {why}");
+                    let (p, t) = (project, thread);
+                    handle.update(move |s, _| s.apply_turn_failed(&p, &t, why));
+                }
+                Err(why) => {
+                    eprintln!("freebuff-rune: run {run}: {why}");
+                    let (p, t) = (project, thread);
+                    handle.update(move |s, _| s.apply_turn_failed(&p, &t, why));
+                }
+            }
+        }
+    });
+}
+
+/// Follow a run until it settles, and say how. The stream is the live path and the poll is the
+/// fallback; both are read for the same two things — the run's status and the last sequence number —
+/// so a stream that closes early is simply re-opened past the events already seen.
+fn follow(hosted: &cloud::Cloud, run: &str) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    let mut after = 0u64;
+    loop {
+        let mut seen: Option<String> = None;
+        let last = hosted.stream(run, after, &mut |event| {
+            if let Some(state) = event.status() {
+                let settled = cloud::is_settled(&state);
+                seen = Some(state);
+                return !settled;
+            }
+            true
+        })?;
+        after = last.max(after);
+        if let Some(state) = seen {
+            if cloud::is_settled(&state) {
+                return Ok(state);
+            }
+        }
+
+        let poll = hosted.poll(run, after)?;
+        for event in &poll.events {
+            if let Some(seq) = event.seq {
+                after = after.max(seq);
+            }
+            if let Some(state) = event.status() {
+                if cloud::is_settled(&state) {
+                    return Ok(state);
+                }
+            }
+        }
+        if let Some(state) = poll.status {
+            if cloud::is_settled(&state) {
+                return Ok(state);
+            }
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30 * 60) {
+            return Err("the run still had not settled after half an hour".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
 }
 
 fn main() {
@@ -99,6 +207,8 @@ fn main() {
                     context: 0.0,
                     branch: None,
                     running: false,
+                    picker: None,
+                    notice: None,
                 });
             }),
             ("settings", |s: &mut State| s.settings_open = true),
@@ -109,6 +219,12 @@ fn main() {
                     authed: true,
                     launch: "snapshot".into(),
                 }
+            }),
+            ("failed", |s: &mut State| {
+                // A turn the cloud refused: one line under the transcript, in its own words.
+                s.projects[0].threads[0].status = model::Status::Failed;
+                s.projects[0].threads[0].notice =
+                    Some("Invalid request origin (HTTP 403)".to_string());
             }),
             ("panel-closed", |s: &mut State| s.panel_open = false),
             ("bare", |s: &mut State| {

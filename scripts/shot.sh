@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Render the shell to PNGs — the same layout the window shows, at 2x, so the files are postable.
 #
-#   scripts/shot.sh                 # shots/{dark,light,empty,settings,panel-closed}.png
+#   scripts/shot.sh                 # shots/{dark,light,empty,settings,failed,panel-closed}.png
 #   SIZE=1600x1000 scripts/shot.sh  # another window size
 #   OUT=shots/pr scripts/shot.sh    # another output directory
 #
@@ -26,7 +26,7 @@ mkdir -p "$out"
 
 # The default state is the dark theme, so it takes no scene name.
 "$bin" --snap "$out/dark.png" --size "$size"
-for scene in light empty settings panel-closed; do
+for scene in light empty settings failed panel-closed; do
   "$bin" --scene "$scene" --snap "$out/$scene.png" --size "$size"
 done
 

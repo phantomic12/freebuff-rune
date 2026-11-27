@@ -47,6 +47,27 @@ pub struct Transcript {
     pub messages: Vec<Message>,
     pub history: History,
     pub elevations: Vec<Elevation>,
+    /// The thread's picker, as `read` answers it: the model, effort and harness a turn on this
+    /// thread is posted with. `models` is where the recorded shapes put them (§9).
+    pub picker: Option<Picker>,
+}
+
+/// The composer's state for one thread, in the cloud's own words: `{"model","effort","harness"}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picker {
+    pub model: String,
+    pub effort: String,
+    pub harness: String,
+}
+
+impl Picker {
+    fn parse(models: &Value) -> Option<Picker> {
+        Some(Picker {
+            model: string(models, "model")?,
+            effort: string(models, "effort").unwrap_or_else(|| "high".to_string()),
+            harness: string(models, "harness").unwrap_or_else(|| "codebuff".to_string()),
+        })
+    }
 }
 
 /// The sidebar's data: every project, each with its threads — and the boot's own cloud session,
@@ -91,17 +112,13 @@ impl Endpoint {
 
     /// `bootstrap` hands back the account, the hosted page's URL and the cloud session token. The
     /// account is what every loopback call needs; the token is what a turn needs (§12), and it is
-    /// kept here instead of dropped because it arrives exactly once per boot.
-    pub fn bootstrap(&self) -> Result<cloud::Session, String> {
+    /// kept here instead of dropped because it arrives exactly once per boot. A boot that carries no
+    /// token still reads — the session is `None` rather than an error.
+    pub fn bootstrap(&self) -> Result<(String, Option<cloud::Session>), String> {
         let reply = self.rpc("bootstrap", &json!({ "launchId": self.launch }))?;
-        match cloud::Session::parse(&reply) {
-            Some(session) => Ok(session),
-            None => {
-                let account = string(&reply, "accountId")
-                    .ok_or_else(|| "bootstrap sent no accountId".to_string())?;
-                Err(format!("bootstrap for {account} sent no cloud session"))
-            }
-        }
+        let account = string(&reply, "accountId")
+            .ok_or_else(|| "bootstrap sent no accountId".to_string())?;
+        Ok((account, cloud::Session::parse(&reply)))
     }
 
     pub fn authorize(&self, account: &str) -> Result<(), String> {
@@ -163,10 +180,7 @@ impl Endpoint {
     /// its threads. A boot that carries no session token still reads; the token is optional to
     /// everything except the write half.
     pub fn snapshot(&self) -> Result<Snapshot, String> {
-        let reply = self.rpc("bootstrap", &json!({ "launchId": self.launch }))?;
-        let account = string(&reply, "accountId")
-            .ok_or_else(|| "bootstrap sent no accountId".to_string())?;
-        let session = cloud::Session::parse(&reply);
+        let (account, session) = self.bootstrap()?;
         self.authorize(&account)?;
         let mut projects = Vec::new();
         for project in self.projects(&account)? {
@@ -256,6 +270,7 @@ impl Transcript {
                 .iter()
                 .filter_map(Elevation::parse)
                 .collect(),
+            picker: reply.get("models").and_then(Picker::parse),
         })
     }
 }
@@ -394,5 +409,7 @@ pub fn thread_from(project: &str, remote: &RemoteThread) -> Thread {
             project: project.to_string(),
             thread: remote.id.clone(),
         }),
+        picker: None,
+        notice: None,
     }
 }

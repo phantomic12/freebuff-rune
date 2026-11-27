@@ -22,7 +22,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>, t: &Tok) -> El {
         .gap(tk::SP6)
         .scroll(rune::ScrollSpec { stick_bottom: true });
 
-    if thread.messages.is_empty() && thread.elevations.is_empty() {
+    if thread.messages.is_empty() && thread.elevations.is_empty() && thread.notice.is_none() {
         return scroll.child(empty(s, t));
     }
 
@@ -57,6 +57,11 @@ pub fn view(s: &State, _cx: &mut Cx<State>, t: &Tok) -> El {
     }
     for elevation in &thread.elevations {
         scroll = scroll.child(approval_card(t, elevation));
+    }
+    // A turn that did not go through says so in the cloud's own words, under the transcript. It is
+    // not drawn as an assistant message: the agent never said it.
+    if let Some(notice) = &thread.notice {
+        scroll = scroll.child(notice_row(t, notice));
     }
     scroll
 }
@@ -241,6 +246,25 @@ fn approval_card(t: &Tok, elevation: &Elevation) -> El {
                     "Deny",
                 )),
         )
+}
+
+/// Why a turn did not go through, as one measure-wide line with the refusal's own sentence.
+fn notice_row(t: &Tok, notice: &str) -> El {
+    measure_col()
+        .key("turn-notice")
+        .border(1.0, t.border)
+        .radius(tk::R_MD)
+        .padding(tk::SP4)
+        .gap(tk::SP2)
+        .fill(t.surface)
+        .child(
+            row()
+                .items_center()
+                .gap(tk::SP3)
+                .child(dot(t.danger, 6.0))
+                .child(text("That turn did not go through").font(tk::label()).color(t.danger)),
+        )
+        .child(text(notice.to_string()).font(tk::body()).color(t.muted).wrap())
 }
 
 /// A new thread's first screen: the wordmark, a line of copy and the starter prompts.
