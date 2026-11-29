@@ -73,8 +73,7 @@ impl Event {
     /// `queued` | `running` | `completed` | `cancelled` | `failed`, when the event says.
     pub fn status(&self) -> Option<String> {
         let value = self.json()?;
-        string(&value, "status")
-            .or_else(|| value.get("run").and_then(|run| string(run, "status")))
+        string(&value, "status").or_else(|| value.get("run").and_then(|run| string(run, "status")))
     }
 }
 
@@ -328,7 +327,12 @@ impl Cloud {
 
     /// One request/reply pair. `floor: 1` rides the two `cloud/*` POSTs the page sets it on, and
     /// nothing else (§12).
-    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, String), String> {
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, String), String> {
         let text = body.map(Value::to_string);
         let mut wire = connect(&self.origin)?;
         wire.set_timeout(Duration::from_secs(60))?;
@@ -353,7 +357,8 @@ impl Cloud {
         }
         wire.write_all(head.as_bytes())
             .map_err(|err| format!("{path}: {err}"))?;
-        let (status, _headers, mut body) = read_head(wire).map_err(|err| format!("{path}: {err}"))?;
+        let (status, _headers, mut body) =
+            read_head(wire).map_err(|err| format!("{path}: {err}"))?;
         let mut text = String::new();
         body.read_to_string(&mut text)
             .map_err(|err| format!("{path}: {err}"))?;
@@ -382,7 +387,10 @@ fn refusal(path: &str, status: u16, body: &str) -> String {
 pub fn events_of(value: &Value) -> Vec<Event> {
     let list = match value {
         Value::Array(list) => Some(list.as_slice()),
-        _ => value.get("events").and_then(Value::as_array).map(Vec::as_slice),
+        _ => value
+            .get("events")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
     };
     list.unwrap_or_default()
         .iter()
@@ -417,23 +425,21 @@ fn connect(origin: &str) -> Result<Wire, String> {
     let (host, port) = match rest.rsplit_once(':') {
         Some((host, port)) if !host.contains(']') || host.starts_with('[') => (
             host.to_string(),
-            port.parse::<u16>().map_err(|_| format!("{origin}: bad port"))?,
+            port.parse::<u16>()
+                .map_err(|_| format!("{origin}: bad port"))?,
         ),
-        _ => (
-            rest.to_string(),
-            if scheme == "https" { 443 } else { 80 },
-        ),
+        _ => (rest.to_string(), if scheme == "https" { 443 } else { 80 }),
     };
-    let tcp = TcpStream::connect((host.as_str(), port))
-        .map_err(|err| format!("{origin}: {err}"))?;
+    let tcp =
+        TcpStream::connect((host.as_str(), port)).map_err(|err| format!("{origin}: {err}"))?;
     if scheme != "https" {
         return Ok(Wire::Plain(tcp));
     }
     let config = tls_config().ok_or_else(|| format!("{origin}: no TLS client"))?;
     let name = rustls::pki_types::ServerName::try_from(host.clone())
         .map_err(|_| format!("{origin}: {host} is not a server name"))?;
-    let conn = rustls::ClientConnection::new(config, name)
-        .map_err(|err| format!("{origin}: {err}"))?;
+    let conn =
+        rustls::ClientConnection::new(config, name).map_err(|err| format!("{origin}: {err}"))?;
     Ok(Wire::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))))
 }
 
@@ -500,10 +506,12 @@ impl Write for Wire {
     }
 }
 
-/// A reply's status, its headers, and a reader for its body — chunked or not, as the reply says.
-fn read_head(
-    mut wire: Wire,
-) -> Result<(u16, Vec<(String, String)>, Box<dyn Read + Send>), String> {
+/// A reply's status, its headers, and a reader for its body.
+type Head = (u16, Vec<(String, String)>, Box<dyn Read + Send>);
+
+/// Split a reply's head off the socket, and hand back a reader for whatever body follows it —
+/// chunked or not, as the reply says.
+fn read_head(mut wire: Wire) -> Result<Head, String> {
     let mut raw = Vec::new();
     let mut byte = [0u8; 1];
     while !raw.ends_with(b"\r\n\r\n") {

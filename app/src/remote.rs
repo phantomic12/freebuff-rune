@@ -116,8 +116,8 @@ impl Endpoint {
     /// token still reads — the session is `None` rather than an error.
     pub fn bootstrap(&self) -> Result<(String, Option<cloud::Session>), String> {
         let reply = self.rpc("bootstrap", &json!({ "launchId": self.launch }))?;
-        let account = string(&reply, "accountId")
-            .ok_or_else(|| "bootstrap sent no accountId".to_string())?;
+        let account =
+            string(&reply, "accountId").ok_or_else(|| "bootstrap sent no accountId".to_string())?;
         Ok((account, cloud::Session::parse(&reply)))
     }
 

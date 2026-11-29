@@ -358,7 +358,9 @@ impl State {
     fn synced_thread(&self, project: &str, thread: &str) -> Option<(usize, usize)> {
         for (p, project_) in self.projects.iter().enumerate() {
             for (t, thread_) in project_.threads.iter().enumerate() {
-                let Some(remote) = &thread_.remote else { continue };
+                let Some(remote) = &thread_.remote else {
+                    continue;
+                };
                 if remote.thread == thread && remote.project == project {
                     return Some((p, t));
                 }

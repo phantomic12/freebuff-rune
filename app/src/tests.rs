@@ -671,7 +671,10 @@ fn the_sync_reads_the_orchestrators_own_data() {
     let snapshot = endpoint.snapshot().expect("projects and threads list");
     assert_eq!(snapshot.account, "acct-7");
     let session = snapshot.session.as_ref().expect("the boot's cloud session");
-    assert_eq!(session.token, "boot-token-7", "the token is kept, not dropped");
+    assert_eq!(
+        session.token, "boot-token-7",
+        "the token is kept, not dropped"
+    );
     assert_eq!(
         session.origin, "https://app.freebuff.web",
         "the hosted origin is the scheme and authority of bootstrap's `url`"
@@ -984,10 +987,11 @@ impl FakeCloud {
                     body.extend_from_slice(&buf[..n]);
                 }
                 let first = head.lines().next().unwrap_or_default().to_string();
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push((first, head, String::from_utf8_lossy(&body).into_owned()));
+                recorded.lock().unwrap().push((
+                    first,
+                    head,
+                    String::from_utf8_lossy(&body).into_owned(),
+                ));
                 let _ = stream.write_all(reply.as_bytes());
                 let _ = stream.flush();
             }
@@ -1078,7 +1082,10 @@ fn the_run_id_is_a_uuid_the_stream_can_be_opened_with() {
     );
     assert!(one.chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
     assert_eq!(&one[14..15], "4", "a v4 uuid");
-    assert!(matches!(&one[19..20], "8" | "9" | "a" | "b"), "its variant bits");
+    assert!(
+        matches!(&one[19..20], "8" | "9" | "a" | "b"),
+        "its variant bits"
+    );
 }
 
 #[test]
@@ -1089,7 +1096,9 @@ fn a_stream_is_followed_by_sequence_number() {
             ": keepalive\n\n",
             "id: 9\nevent: message\ndata: {\"seq\":9,\"status\":\"completed\"}\n\n",
         ]),
-        chunked_stream(&["id: 12\nevent: message\ndata: {\"seq\":12,\"status\":\"completed\"}\n\n"]),
+        chunked_stream(&[
+            "id: 12\nevent: message\ndata: {\"seq\":12,\"status\":\"completed\"}\n\n",
+        ]),
     ]);
     let cloud = crate::cloud::Cloud::open(&fake.origin, "boot-token-7");
 
@@ -1100,7 +1109,10 @@ fn a_stream_is_followed_by_sequence_number() {
             true
         })
         .expect("the stream ends by itself");
-    assert_eq!(last, 9, "the last sequence number is what a reconnect resumes from");
+    assert_eq!(
+        last, 9,
+        "the last sequence number is what a reconnect resumes from"
+    );
     assert_eq!(seen.len(), 2, "the keepalive comment is not an event");
     assert_eq!(seen[0].status().as_deref(), Some("running"));
     assert_eq!(seen[1].status().as_deref(), Some("completed"));
@@ -1134,7 +1146,11 @@ fn a_stream_stops_when_the_caller_says_so() {
             false
         })
         .expect("a stop is not an error");
-    assert_eq!((count, last), (1, 1), "one event read, then the caller stopped it");
+    assert_eq!(
+        (count, last),
+        (1, 1),
+        "one event read, then the caller stopped it"
+    );
 }
 
 #[test]
@@ -1169,7 +1185,10 @@ fn a_poll_returns_the_same_events_as_a_list() {
         "a reply that states no run status leaves it alone"
     );
     let (first, head, _) = fake.seen().remove(0);
-    assert_eq!(first, "GET /api/workspace/cloud/runs/run-3?after=3 HTTP/1.1");
+    assert_eq!(
+        first,
+        "GET /api/workspace/cloud/runs/run-3?after=3 HTTP/1.1"
+    );
     assert!(
         !head.to_ascii_lowercase().contains("floor:"),
         "only the two cloud POSTs carry floor: 1"
@@ -1331,8 +1350,7 @@ fn a_run_is_followed_until_the_poll_says_it_settled() {
     let calls = fake.seen();
     assert_eq!(calls.len(), 2);
     assert_eq!(
-        calls[1].0,
-        "GET /api/workspace/cloud/runs/run-3?after=4 HTTP/1.1",
+        calls[1].0, "GET /api/workspace/cloud/runs/run-3?after=4 HTTP/1.1",
         "the poll resumes past the last event the stream carried"
     );
 }

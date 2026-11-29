@@ -162,10 +162,10 @@ fn follow(hosted: &cloud::Cloud, run: &str) -> Result<String, String> {
             true
         })?;
         after = last.max(after);
-        if let Some(state) = seen {
-            if cloud::is_settled(&state) {
-                return Ok(state);
-            }
+        if let Some(state) = seen
+            && cloud::is_settled(&state)
+        {
+            return Ok(state);
         }
 
         let poll = hosted.poll(run, after)?;
@@ -173,16 +173,16 @@ fn follow(hosted: &cloud::Cloud, run: &str) -> Result<String, String> {
             if let Some(seq) = event.seq {
                 after = after.max(seq);
             }
-            if let Some(state) = event.status() {
-                if cloud::is_settled(&state) {
-                    return Ok(state);
-                }
-            }
-        }
-        if let Some(state) = poll.status {
-            if cloud::is_settled(&state) {
+            if let Some(state) = event.status()
+                && cloud::is_settled(&state)
+            {
                 return Ok(state);
             }
+        }
+        if let Some(state) = poll.status
+            && cloud::is_settled(&state)
+        {
+            return Ok(state);
         }
         if started.elapsed() > std::time::Duration::from_secs(30 * 60) {
             return Err("the run still had not settled after half an hour".to_string());

@@ -262,9 +262,18 @@ fn notice_row(t: &Tok, notice: &str) -> El {
                 .items_center()
                 .gap(tk::SP3)
                 .child(dot(t.danger, 6.0))
-                .child(text("That turn did not go through").font(tk::label()).color(t.danger)),
+                .child(
+                    text("That turn did not go through")
+                        .font(tk::label())
+                        .color(t.danger),
+                ),
         )
-        .child(text(notice.to_string()).font(tk::body()).color(t.muted).wrap())
+        .child(
+            text(notice.to_string())
+                .font(tk::body())
+                .color(t.muted)
+                .wrap(),
+        )
 }
 
 /// A new thread's first screen: the wordmark, a line of copy and the starter prompts.
